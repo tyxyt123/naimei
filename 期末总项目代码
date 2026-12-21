@@ -1,0 +1,146 @@
+# !pip install -r ../requirements.txt
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report, confusion_matrix, recall_score, f1_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
+import optuna
+import shap
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from statsmodels.stats.contingency_tables import mcnemar
+
+plt.rcParams['font.sans-serif'] = ['WenQuanYi Zen Hei']
+plt.rcParams['axes.unicode_minus'] = False
+
+df = pd.read_csv("./data/Telco-Customer-Churn.csv")
+df = df.drop("customerID", axis=1)
+df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
+df["TotalCharges"].fillna(df["TotalCharges"].median(), inplace=True)
+
+y = df["Churn"].map({"Yes": 1, "No": 0})
+X_raw = df.drop("Churn", axis=1)
+
+cat_cols = [
+    'gender','Partner','Dependents','PhoneService','MultipleLines','InternetService',
+    'OnlineSecurity','OnlineBackup','DeviceProtection','TechSupport','StreamingTV',
+    'StreamingMovies','Contract','PaperlessBilling','PaymentMethod'
+]
+num_cols = ['SeniorCitizen','tenure','MonthlyCharges','TotalCharges']
+
+X_cat = pd.get_dummies(X_raw[cat_cols], drop_first=False)
+scaler = StandardScaler()
+X_num = pd.DataFrame(scaler.fit_transform(X_raw[num_cols]), columns=num_cols)
+X = pd.concat([X_num, X_cat], axis=1)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+# EDA + 阶段一基准
+corr = df[["tenure","MonthlyCharges","TotalCharges"]].corr()
+print("相关系数：")
+print(corr)
+plt.figure(figsize=(6,4))
+sns.heatmap(corr, annot=True, cmap="Blues")
+plt.title("数值特征相关性")
+plt.show()
+
+models = {
+    "LR": LogisticRegression(max_iter=1000),
+    "NB": GaussianNB(),
+    "KNN": KNeighborsClassifier(),
+    "SVM": SVC(probability=True),
+    "RF": RandomForestClassifier(random_state=42),
+    "DT": DecisionTreeClassifier(random_state=42),
+    "XGB": XGBClassifier(random_state=42, eval_metric="logloss")
+}
+for name, clf in models.items():
+    clf.fit(X_train, y_train)
+    pred = clf.predict(X_test)
+    print(f"\n==== {name} ====")
+    print(classification_report(y_test, pred))
+
+# 阶段二调参
+lr = LogisticRegression(max_iter=1000)
+grid = {"C": [0.01, 0.1, 1, 10, 100]}
+gs = GridSearchCV(lr, grid, cv=5, scoring="f1")
+gs.fit(X_train, y_train)
+print("LR 最优：", gs.best_params_, gs.best_score_)
+lr_best = gs.best_estimator_
+
+def objective(trial):
+    params = {
+        "max_depth": trial.suggest_int("max_depth", 2, 10),
+        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3),
+        "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+        "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+    }
+    clf = XGBClassifier(**params, random_state=42, eval_metric="logloss")
+    return cross_val_score(clf, X_train, y_train, cv=5, scoring="f1").mean()
+
+study = optuna.create_study(direction="maximize")
+study.optimize(objective, n_trials=30)
+best_xgb = XGBClassifier(**study.best_params, random_state=42, eval_metric="logloss")
+best_xgb.fit(X_train, y_train)
+y_proba = best_xgb.predict_proba(X_test)[:,1]
+
+def cost_calc(proba, y_true, th):
+    pred = (proba > th).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, pred).ravel()
+    cost = fn * 500 + fp * 50
+    rec = recall_score(y_true, pred)
+    return pred, rec, cost
+pred0, rec0, cost0 = cost_calc(y_proba, y_test, 0.5)
+pred_t, rec_t, cost_t = cost_calc(y_proba, y_test, 0.33)
+print(f"阈值0.5：召回 {rec0:.4f}，成本 {cost0}")
+print(f"阈值0.33：召回 {rec_t:.4f}，成本 {cost_t}")
+
+explainer = shap.TreeExplainer(best_xgb)
+shap_values = explainer.shap_values(X_test)
+plt.figure()
+shap.summary_plot(shap_values, X_test, plot_type="bar")
+
+# 无监督
+kmeans = KMeans(n_clusters=4, random_state=42, n_init="auto")
+cluster_label = kmeans.fit_predict(X)
+print("各簇流失率：")
+for c in range(4):
+    print(f"簇{c}：流失率 {y[cluster_label == c].mean():.3f}")
+
+pca = PCA()
+X_pca = pca.fit_transform(X)
+print("PCA 累计方差前12项：", np.cumsum(pca.explained_variance_ratio_)[:12])
+
+tsne = TSNE(n_components=2, random_state=42)
+X_tsne = tsne.fit_transform(X)
+plt.figure(figsize=(6,5))
+plt.scatter(X_tsne[:,0], X_tsne[:,1], c=y, alpha=0.6, s=10)
+plt.title("t-SNE 可视化")
+plt.show()
+
+# McNemar
+pred_lr = lr_best.predict(X_test)
+table = [
+    [sum((pred_lr == 1) & (pred_t == 1)), sum((pred_lr == 1) & (pred_t == 0))],
+    [sum((pred_lr == 0) & (pred_t == 1)), sum((pred_lr == 0) & (pred_t == 0))]
+]
+res = mcnemar(table, exact=True)
+print("McNemar p 值：", res.pvalue)
+
+# 失败对比示例
+xgb_weighted = XGBClassifier(scale_pos_weight=3, random_state=42, eval_metric="logloss")
+xgb_weighted.fit(X_train, y_train)
+pred_w = xgb_weighted.predict(X_test)
+print(classification_report(y_test, pred_w))
