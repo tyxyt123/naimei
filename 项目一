@@ -1,0 +1,73 @@
+# !pip install -r ../requirements.txt
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report
+from sklearn.linear_model import LogisticRegression
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
+
+plt.rcParams['font.sans-serif'] = ['WenQuanYi Zen Hei']
+plt.rcParams['axes.unicode_minus'] = False
+
+# 本地读取
+df = pd.read_csv("./data/Telco-Customer-Churn.csv")
+df = df.drop("customerID", axis=1)
+df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
+df["TotalCharges"].fillna(df["TotalCharges"].median(), inplace=True)
+
+y = df["Churn"].map({"Yes": 1, "No": 0})
+X_raw = df.drop("Churn", axis=1)
+
+cat_cols = [
+    'gender','Partner','Dependents','PhoneService','MultipleLines','InternetService',
+    'OnlineSecurity','OnlineBackup','DeviceProtection','TechSupport','StreamingTV',
+    'StreamingMovies','Contract','PaperlessBilling','PaymentMethod'
+]
+num_cols = ['SeniorCitizen','tenure','MonthlyCharges','TotalCharges']
+
+X_cat = pd.get_dummies(X_raw[cat_cols], drop_first=False)
+scaler = StandardScaler()
+X_num = pd.DataFrame(scaler.fit_transform(X_raw[num_cols]), columns=num_cols)
+X = pd.concat([X_num, X_cat], axis=1)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+print("原始数据形状：", df.shape)
+print("特征维度：", X.shape)
+print("流失分布：")
+print(y.value_counts(normalize=True))
+
+corr = df[["tenure","MonthlyCharges","TotalCharges"]].corr()
+print("相关系数矩阵：")
+print(corr)
+plt.figure(figsize=(6,4))
+sns.heatmap(corr, annot=True, cmap="Blues")
+plt.title("数值特征相关性")
+plt.show()
+
+models = {
+    "LR": LogisticRegression(max_iter=1000),
+    "NB": GaussianNB(),
+    "KNN": KNeighborsClassifier(),
+    "SVM": SVC(probability=True),
+    "RF": RandomForestClassifier(random_state=42),
+    "DT": DecisionTreeClassifier(random_state=42),
+    "XGB": XGBClassifier(random_state=42, eval_metric="logloss")
+}
+
+for name, clf in models.items():
+    clf.fit(X_train, y_train)
+    pred = clf.predict(X_test)
+    print(f"\n==== {name} ====")
+    print(classification_report(y_test, pred))
