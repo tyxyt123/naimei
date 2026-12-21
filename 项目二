@@ -1,0 +1,88 @@
+# !pip install -r ../requirements.txt
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report, confusion_matrix, recall_score, f1_score
+from sklearn.linear_model import LogisticRegression
+from xgboost import XGBClassifier
+import optuna
+import shap
+
+plt.rcParams['font.sans-serif'] = ['WenQuanYi Zen Hei']
+plt.rcParams['axes.unicode_minus'] = False
+
+df = pd.read_csv("./data/Telco-Customer-Churn.csv")
+df = df.drop("customerID", axis=1)
+df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
+df["TotalCharges"].fillna(df["TotalCharges"].median(), inplace=True)
+
+y = df["Churn"].map({"Yes": 1, "No": 0})
+X_raw = df.drop("Churn", axis=1)
+
+cat_cols = [
+    'gender','Partner','Dependents','PhoneService','MultipleLines','InternetService',
+    'OnlineSecurity','OnlineBackup','DeviceProtection','TechSupport','StreamingTV',
+    'StreamingMovies','Contract','PaperlessBilling','PaymentMethod'
+]
+num_cols = ['SeniorCitizen','tenure','MonthlyCharges','TotalCharges']
+
+X_cat = pd.get_dummies(X_raw[cat_cols], drop_first=False)
+scaler = StandardScaler()
+X_num = pd.DataFrame(scaler.fit_transform(X_raw[num_cols]), columns=num_cols)
+X = pd.concat([X_num, X_cat], axis=1)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+lr = LogisticRegression(max_iter=1000)
+grid = {"C": [0.01, 0.1, 1, 10, 100]}
+gs = GridSearchCV(lr, grid, cv=5, scoring="f1")
+gs.fit(X_train, y_train)
+print("LR 网格最优参数：", gs.best_params_)
+print("交叉验证F1：", gs.best_score_)
+lr_best = gs.best_estimator_
+
+def objective(trial):
+    params = {
+        "max_depth": trial.suggest_int("max_depth", 2, 10),
+        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3),
+        "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+        "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+    }
+    clf = XGBClassifier(**params, random_state=42, eval_metric="logloss")
+    score = cross_val_score(clf, X_train, y_train, cv=5, scoring="f1").mean()
+    return score
+
+study = optuna.create_study(direction="maximize")
+study.optimize(objective, n_trials=30)
+print("XGB 最优参数：", study.best_params)
+print("最优交叉验证F1：", study.best_value)
+
+best_xgb = XGBClassifier(**study.best_params, random_state=42, eval_metric="logloss")
+best_xgb.fit(X_train, y_train)
+y_proba = best_xgb.predict_proba(X_test)[:, 1]
+
+def cost_calc(proba, y_true, th):
+    pred = (proba > th).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, pred).ravel()
+    cost = fn * 500 + fp * 50
+    rec = recall_score(y_true, pred)
+    return pred, rec, cost
+
+th0 = 0.5
+th_target = 0.33
+pred0, rec0, cost0 = cost_calc(y_proba, y_test, th0)
+pred_t, rec_t, cost_t = cost_calc(y_proba, y_test, th_target)
+
+print(f"阈值 0.5 ｜召回：{rec0:.4f} ｜成本：{cost0}")
+print(f"阈值 0.33｜召回：{rec_t:.4f} ｜成本：{cost_t}")
+
+explainer = shap.TreeExplainer(best_xgb)
+shap_values = explainer.shap_values(X_test)
+plt.figure()
+shap.summary_plot(shap_values, X_test, plot_type="bar")
